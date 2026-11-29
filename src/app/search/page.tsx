@@ -3,8 +3,7 @@
 import type { Metadata } from 'next';
 import ProductCard from '@/components/ProductCard';
 import { runSearchPipeline, type SearchFilters } from '@/lib/search-pipeline';
-
-const CATEGORIES = ['Electronics', 'Dress', 'Books', 'Accessories'];
+import { CATEGORIES } from '@/lib/catalog';
 
 export async function generateMetadata({
   searchParams,
@@ -73,8 +72,8 @@ export default async function SearchPage({
           >
             <option value="">All</option>
             {CATEGORIES.map((c) => (
-              <option key={c} value={c}>
-                {c}
+              <option key={c.slug} value={c.name}>
+                {c.label}
               </option>
             ))}
           </select>
