@@ -261,40 +261,77 @@ export async function POST(request: Request) {
   const limited = rateLimit(`chat:${clientIp(request)}`, CHAT_REQUESTS_PER_MINUTE, 60_000);
   if (!limited.ok) return tooManyRequests(limited.retryAfterSec);
 
+  // ---- Preflight. These checks run before we open the stream, so they can
+  // still answer with a real HTTP status code (the widget reads res.ok). Once
+  // the stream is open the response is already 200, so later failures are
+  // delivered as an SSE `error` event instead.
+  let messages: ChatMessage[];
   try {
-    const { messages } = (await request.json()) as { messages: ChatMessage[] };
-    if (!Array.isArray(messages) || messages.length === 0) {
-      return NextResponse.json({ error: 'messages[] is required.' }, { status: 400 });
-    }
-    if (!process.env.GROQ_API_KEY) {
-      return NextResponse.json({ error: 'Chat agent is not configured (missing GROQ_API_KEY).' }, { status: 503 });
-    }
+    ({ messages } = (await request.json()) as { messages: ChatMessage[] });
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return NextResponse.json({ error: 'messages[] is required.' }, { status: 400 });
+  }
+  if (!process.env.GROQ_API_KEY) {
+    return NextResponse.json({ error: 'Chat agent is not configured (missing GROQ_API_KEY).' }, { status: 503 });
+  }
 
-    const supabase = createRouteHandlerClient({ cookies });
-    const { data: { user } } = await supabase.auth.getUser();
+  const supabase = createRouteHandlerClient({ cookies });
+  const { data: { user } } = await supabase.auth.getUser();
 
-    // Keep only user/assistant turns (so a client can't smuggle in its own
-    // `system` or `tool` messages), cap the length, and make sure the window
-    // doesn't start on an assistant reply.
-    const history = messages
-      .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-      .slice(-MAX_HISTORY_MESSAGES)
-      .map((m) => ({ role: m.role, content: String(m.content ?? '').slice(0, MAX_HISTORY_CHARS) }));
-    while (history.length > 0 && history[0].role !== 'user') history.shift();
-    if (history.length === 0) {
-      return NextResponse.json({ error: 'A user message is required.' }, { status: 400 });
-    }
-    const lastUserText = [...history].reverse().find((m) => m.role === 'user')?.content ?? '';
+  // Keep only user/assistant turns (so a client can't smuggle in its own
+  // `system` or `tool` messages), cap the length, and make sure the window
+  // doesn't start on an assistant reply.
+  const history = messages
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map((m) => ({ role: m.role, content: String(m.content ?? '').slice(0, MAX_HISTORY_CHARS) }));
+  while (history.length > 0 && history[0].role !== 'user') history.shift();
+  if (history.length === 0) {
+    return NextResponse.json({ error: 'A user message is required.' }, { status: 400 });
+  }
+  const lastUserText = [...history].reverse().find((m) => m.role === 'user')?.content ?? '';
 
-    const conversation: ChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
-    let lastSearchResults: SearchedProduct[] = [];
-    let searched = false; // did we actually query the catalog this turn?
-    const extraPrices: number[] = []; // prices from cart views / product details, for the guardrail
-    const trace: TraceStep[] = []; // Thought → Action → Observation, shown in the UI
-    // Every successful reply carries the trace so the widget can show the steps.
-    const respond = (reply: string) => NextResponse.json({ reply, steps: trace });
+  // ---- Stream. We emit a `step` event as each agent pass completes (so the UI
+  // shows the agent working in real time), then exactly one terminal event:
+  // `done` with the final reply + full trace, or `error`. The reply itself is
+  // produced exactly as before — grounding-checked or short-circuited on the
+  // server — so streaming the PROGRESS never leaks unvalidated text.
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let closed = false;
+      const send = (event: string, data: unknown) => {
+        if (closed) return;
+        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+      const finish = () => {
+        if (!closed) {
+          closed = true;
+          controller.close();
+        }
+      };
 
-    for (let step = 0; step < MAX_STEPS; step++) {
+      const conversation: ChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }, ...history];
+      let lastSearchResults: SearchedProduct[] = [];
+      let searched = false; // did we actually query the catalog this turn?
+      const extraPrices: number[] = []; // prices from cart views / product details, for the guardrail
+      const trace: TraceStep[] = []; // Thought → Action → Observation, shown in the UI
+      // Terminal success: send the final reply (with the full trace) and close.
+      const done = (reply: string) => {
+        send('done', { reply, steps: trace });
+        finish();
+      };
+      // Terminal failure after the stream is open — delivered as an event.
+      const fail = (error: string) => {
+        send('error', { error });
+        finish();
+      };
+
+      try {
+        for (let step = 0; step < MAX_STEPS; step++) {
       // Llama on Groq intermittently emits malformed function-call syntax, which
       // Groq rejects with 400 "Failed to call a function" (tool_use_failed)
       // instead of retrying internally — observed failing ~50% of identical
@@ -355,13 +392,8 @@ export async function POST(request: Request) {
 
       if (res.status === 429) {
         console.error('[chat] Groq rate limit not recoverable within wait budget');
-        return NextResponse.json(
-          {
-            error:
-              'The assistant is busy right now (free-tier rate limit). Please try again in a few seconds.',
-          },
-          { status: 429 }
-        );
+        fail('The assistant is busy right now (free-tier rate limit). Please try again in a few seconds.');
+        return;
       }
 
       if (!res.ok) {
@@ -376,20 +408,20 @@ export async function POST(request: Request) {
         } catch {
           /* keep raw text */
         }
-        return NextResponse.json(
-          {
-            error:
-              process.env.NODE_ENV === 'development'
-                ? `Groq ${res.status}: ${detail}`
-                : 'Chat agent request failed.',
-          },
-          { status: 502 }
+        fail(
+          process.env.NODE_ENV === 'development'
+            ? `Groq ${res.status}: ${detail}`
+            : 'Chat agent request failed.'
         );
+        return;
       }
 
       const data = await res.json();
       const choice = data.choices?.[0]?.message;
-      if (!choice) return NextResponse.json({ error: 'No response from model.' }, { status: 502 });
+      if (!choice) {
+        fail('No response from model.');
+        return;
+      }
 
       const toolCalls = choice.tool_calls as
         | { id: string; function: { name: string; arguments: string } }[]
@@ -408,10 +440,12 @@ export async function POST(request: Request) {
         // Final answer — no more tools requested. Verify it before trusting it.
         const reply = choice.content ?? '';
         if (isGrounded(reply, lastSearchResults, extraPrices)) {
-          return respond(reply);
+          done(reply);
+          return;
         }
         console.warn('[chat] ungrounded reply discarded, using deterministic fallback:', reply);
-        return respond(groundedFallback(lastSearchResults, searched));
+        done(groundedFallback(lastSearchResults, searched));
+        return;
       }
 
       // The model's visible "Thought" for this step (its one-sentence plan), if
@@ -484,6 +518,10 @@ export async function POST(request: Request) {
         trace[firstTraceIndex].thought = stepThought;
       }
 
+      // Stream the step(s) this pass produced so the widget shows the agent
+      // working in real time instead of waiting for the whole loop to finish.
+      for (const st of trace.slice(firstTraceIndex)) send('step', st);
+
       // Every call this step was a write action (add / wishlist / save) and the
       // user asked for nothing more: the outcome is fully known, so answer from
       // the tool results directly. Saves a whole LLM pass (~1.3k tokens), which
@@ -494,7 +532,8 @@ export async function POST(request: Request) {
         outcomes.length > 0 &&
         !COMPOUND_INTENT.test(lastUserText)
       ) {
-        return respond(describeWrites(outcomes));
+        done(describeWrites(outcomes));
+        return;
       }
 
       // Same idea for pure read-only views of the user's own cart/wishlist: the
@@ -505,14 +544,27 @@ export async function POST(request: Request) {
         readOutcomes.length > 0 &&
         !WRITE_VERB.test(lastUserText)
       ) {
-        return respond(describeReads(readOutcomes));
+        done(describeReads(readOutcomes));
+        return;
       }
-      // loop again so the model can read the tool results and respond/act further
-    }
+          // loop again so the model can read the tool results and respond/act further
+        }
 
-    return respond("I've made several changes — is there anything else you'd like?");
-  } catch (e) {
-    console.error('chat route failed:', e);
-    return NextResponse.json({ error: 'Chat failed.' }, { status: 500 });
-  }
+        done("I've made several changes — is there anything else you'd like?");
+      } catch (e) {
+        console.error('chat route failed:', e);
+        fail('Chat failed.');
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      // Tell proxies (and Nginx on the host) not to buffer the stream.
+      'X-Accel-Buffering': 'no',
+    },
+  });
 }

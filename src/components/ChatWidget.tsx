@@ -47,6 +47,8 @@ export default function ChatWidget() {
   const [messages, setMessages] = useState<Message[]>([{ role: 'assistant', content: STARTER }]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  // Steps streamed from the agent as it works, shown live until the reply lands.
+  const [liveSteps, setLiveSteps] = useState<Step[]>([]);
   const [listening, setListening] = useState(false);
   const [speakReplies, setSpeakReplies] = useState(true);
   const [voiceSupported, setVoiceSupported] = useState(false);
@@ -95,6 +97,7 @@ export default function ChatWidget() {
       setMessages(next);
       setInput('');
       setLoading(true);
+      setLiveSteps([]);
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
@@ -102,21 +105,74 @@ export default function ChatWidget() {
           // Send only role + content — the reasoning trace is display-only.
           body: JSON.stringify({ messages: next.map(({ role, content }) => ({ role, content })) }),
         });
-        const data = await res.json();
-        const reply = data.reply || data.error || 'Something went wrong.';
-        setMessages([...next, { role: 'assistant', content: reply, steps: data.steps }]);
-        // The agent writes to the cart on the SERVER, so the page's cart state (navbar
-        // badge, /cart) doesn't know. If it touched the cart, re-read it.
-        const touchedCart =
-          Array.isArray(data.steps) && data.steps.some((s: Step) => /^(add_to_cart|remove_from_cart)\(/.test(s.action));
+
+        // Preflight failures (rate limit, bad input, not configured) come back as
+        // a normal JSON error with a real status code — handle those first.
+        if (!res.ok || !res.body) {
+          let msg = 'Something went wrong.';
+          try {
+            msg = (await res.json()).error || msg;
+          } catch {
+            /* keep default */
+          }
+          setMessages([...next, { role: 'assistant', content: msg }]);
+          if (viaVoice) speak(msg);
+          return;
+        }
+
+        // Otherwise it's a Server-Sent Events stream: `step` events as the agent
+        // works, then one terminal `done` (final reply + full trace) or `error`.
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        const steps: Step[] = [];
+        let reply = '';
+        let errored = '';
+        let buffer = '';
+
+        for (;;) {
+          const { value, done: streamDone } = await reader.read();
+          if (streamDone) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          // SSE frames are separated by a blank line.
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const evMatch = frame.match(/^event:\s*(.+)$/m);
+            const dataMatch = frame.match(/^data:\s*(.+)$/m);
+            if (!evMatch || !dataMatch) continue;
+            const event = evMatch[1].trim();
+            let payload: { steps?: Step[]; reply?: string; error?: string } & Step;
+            try {
+              payload = JSON.parse(dataMatch[1]);
+            } catch {
+              continue;
+            }
+            if (event === 'step') {
+              steps.push(payload);
+              setLiveSteps([...steps]);
+            } else if (event === 'done') {
+              reply = payload.reply ?? '';
+            } else if (event === 'error') {
+              errored = payload.error ?? 'Something went wrong.';
+            }
+          }
+        }
+
+        const finalText = reply || errored || 'Something went wrong.';
+        setMessages([...next, { role: 'assistant', content: finalText, steps: reply ? steps : undefined }]);
+        // The agent writes to the cart on the SERVER, so the page's cart state
+        // (navbar badge, /cart) doesn't know. If it touched the cart, re-read it.
+        const touchedCart = steps.some((s) => /^(add_to_cart|remove_from_cart)\(/.test(s.action));
         if (touchedCart) void refreshCart();
-        if (viaVoice) speak(reply);
+        if (viaVoice) speak(finalText);
       } catch {
         const reply = 'Sorry, I had trouble reaching the assistant.';
         setMessages([...next, { role: 'assistant', content: reply }]);
         if (viaVoice) speak(reply);
       } finally {
         setLoading(false);
+        setLiveSteps([]);
       }
     },
     [input, loading, messages, speak, refreshCart]
@@ -277,7 +333,34 @@ export default function ChatWidget() {
             )}
             {loading && (
               <div className="flex justify-start">
-                <div className="rounded-xl bg-slate-800 px-3 py-2 text-sm text-slate-400">Thinking…</div>
+                <div className="max-w-[85%] rounded-xl bg-slate-800 px-3 py-2 text-sm text-slate-400">
+                  {liveSteps.length === 0 ? (
+                    <span className="inline-flex items-center gap-1">
+                      Thinking
+                      <span className="inline-flex gap-0.5">
+                        <span className="h-1 w-1 animate-bounce rounded-full bg-slate-500 [animation-delay:-0.3s]" />
+                        <span className="h-1 w-1 animate-bounce rounded-full bg-slate-500 [animation-delay:-0.15s]" />
+                        <span className="h-1 w-1 animate-bounce rounded-full bg-slate-500" />
+                      </span>
+                    </span>
+                  ) : (
+                    <ol className="space-y-1.5">
+                      {liveSteps.map((s, i) => (
+                        <li key={i} className="flex items-start gap-1.5">
+                          <span className="mt-0.5 text-emerald-400">✓</span>
+                          <span>
+                            <code className="break-all text-slate-300">{s.action}</code>
+                            <span className="text-slate-500"> — {s.observation}</span>
+                          </span>
+                        </li>
+                      ))}
+                      <li className="flex items-center gap-1.5 text-slate-500">
+                        <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-600 border-t-indigo-400" />
+                        Working…
+                      </li>
+                    </ol>
+                  )}
+                </div>
               </div>
             )}
             <div ref={bottomRef} />
