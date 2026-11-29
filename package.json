@@ -10,6 +10,7 @@
     "embeddings": "node scripts/generate-embeddings.mjs",
     "image-embeddings": "node scripts/generate-image-embeddings.mjs",
     "evaluate": "node scripts/evaluate.mjs",
+    "evaluate:generation": "node scripts/evaluate-generation.mjs",
     "test": "vitest run",
     "extract:samples": "node scripts/make-sample-docs.mjs",
     "eval:extract": "node scripts/eval-extraction.mjs"
