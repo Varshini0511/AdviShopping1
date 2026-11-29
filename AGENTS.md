@@ -1,7 +1,7 @@
 # AGENTS.md — AdviShopping handoff & project context
 
 Read this first. It is written so a coding agent (or a person) can pick the project up cold and continue
-without re-asking the owner for context. Last updated: **2026-10-16**.
+without re-asking the owner for context. Last updated: **2026-11-29**.
 
 For the public-facing description see [README.md](README.md). This file is the *working* knowledge:
 how it fits together, what must not be broken, what is unfinished, and how the owner likes to work.
@@ -26,11 +26,12 @@ honest about its limits (the README has a "Known limitations" section — keep i
 ## 2. Current status (snapshot)
 
 - Branch `main`, remote `https://github.com/Varshini0511/AdviShopping1.git`. Live site: https://advishopping1.onrender.com (Render free tier, auto-deploys from `main`).
-- **Latest work (2026-10-23): Document AI** — `/extract` + `POST /api/extract` extract invoices, receipts and product datasheets (PDF text layer or photo). 72 unit tests pass; **13/13 documents extracted correctly** on the generated eval set (incl. 3 degraded phone photos), the trap invoice with a wrong printed total was flagged for review, 0/12 false alarms; ~0.8 s/doc. Details: README "Document extraction" and §9 "Document extraction invariants". Verified inside the PRODUCTION build (unpdf bundles fine).
+- **Latest work (2026-11-28/29): Catalog + UI + two AI concepts.** Catalog grown to **164 products / 8 categories** with real images and a fixed price model (see §8); storefront UI rebuilt production-grade (`src/lib/catalog.ts` single source of truth, new `ProductCard`/`Navbar`/home/category/`ProductDetails`). Plus two portfolio concepts: **(1) LLM-as-a-judge** — `scripts/evaluate-generation.mjs` / `npm run evaluate:generation` grades the stage-6 summary on faithfulness/relevance/helpfulness with a second Groq call (temp 0, rationale-before-score, `JUDGE_MODEL` overridable for self-preference bias); complements the retrieval-only `npm run evaluate`. **(2) Agent streaming (SSE)** — `src/app/api/chat/route.ts` now returns `text/event-stream`: a `step` event per agent pass then a terminal `done` (reply+trace) or `error`; `ChatWidget` renders steps live. Streams PROGRESS only — the final reply is still grounding-checked server-side, so the guardrail is intact; preflight errors still return real HTTP status + JSON. Also fixed a Supabase auth rate-limit burn: Navbar + CartContext use `getSession()` (local) instead of `getUser()` (network) on mount. All committed + pushed to `main`; tsc/lint/`next build` pass.
+- **Earlier work (2026-10-23): Document AI** — `/extract` + `POST /api/extract` extract invoices, receipts and product datasheets (PDF text layer or photo). 72 unit tests pass; **13/13 documents extracted correctly** on the generated eval set (incl. 3 degraded phone photos), the trap invoice with a wrong printed total was flagged for review, 0/12 false alarms; ~0.8 s/doc. Details: README "Document extraction" and §9 "Document extraction invariants". Verified inside the PRODUCTION build (unpdf bundles fine).
 - **Security hygiene (2026-10-24):** `next` upgraded to 15.5.28; `npm audit --omit=dev` = 0 critical; both upload routes verify file type from **bytes** via `src/lib/file-sniff.ts` (an SVG/HEIF labelled image/png is rejected).
 - **Production-readiness pass (2026-10-24):** added `remove_from_cart`; cart badge refreshes after the agent changes the cart (`CartContext.refreshCart`); wishlist re-save no longer needs an UPDATE policy (`ignoreDuplicates`); `/api/health`; forgot-password flow (`/login?mode=reset` → `/reset-password`); `/privacy`; `.env.example`; visual-search "disabled" banner; lint is at 0 warnings. **Supabase Redirect URLs must now include `<site>/reset-password`** (in addition to `<site>/callback`).
 - **CI:** `.github/workflows/ci.yml` runs `tsc`, `lint`, `npm test` on push/PR. **Keep-alive:** `.github/workflows/keepalive.yml` pings the live site daily and FAILS (GitHub emails the owner) if the catalog does not render.
-- **Supabase project:** was found DOWN on 2026-10-23 (`swcixbjrvjszbmpwiwwv.supabase.co` NXDOMAIN, the signature of a paused free-tier project; empty live catalog). It was **restored by 2026-10-24** (hostname resolves, live home page renders 32 products). It WILL pause again after ~1 week idle unless the keep-alive workflow keeps running — check the Actions tab. Check with `nslookup <host> 8.8.8.8`.
+- **Supabase project:** was found DOWN on 2026-10-23 (`swcixbjrvjszbmpwiwwv.supabase.co` NXDOMAIN, the signature of a paused free-tier project; empty live catalog). It was **restored by 2026-10-24** (hostname resolves, live home page renders the catalog). It WILL pause again after ~1 week idle unless the keep-alive workflow keeps running — check the Actions tab. Check with `nslookup <host> 8.8.8.8`.
 - **Not live yet:** the **Try the demo** button — `NEXT_PUBLIC_DEMO_EMAIL/PASSWORD` are not set on Render (build-time vars: set, then clear-cache redeploy). The demo user also still has to be created.
 - **Done & working:** hybrid search, filters, agent (+voice, ReAct trace, `get_product_details`), visual search, **document extraction**, search evaluation, sign-up / sign-in / demo login, mobile + laptop layouts, OG share card, error/404 pages, rate limiting, upload validation, security headers, unit tests + CI.
 - **Local servers:** check ports 3000/3100/3200 before starting another (`Get-NetTCPConnection -LocalPort <p> -State Listen`); see §4 to stop one.
@@ -72,12 +73,13 @@ honest about its limits (the README has a "Known limitations" section — keep i
 |---|---|
 | `npm run dev` | Dev server, Turbopack, port 3000 |
 | `npm run build` | Production build. **Use `next build` (no `--turbopack`)** — Turbopack tolerated errors the real build rejects. Build queries Supabase (`generateStaticParams`), so `.env.local` must be valid. |
-| `npm run start -- -p 3100` | Serve the production build on 3100 |
+| `npx next start -p 3100` | Serve the production build on 3100. **On Windows use this, not `npm run start -- -p 3100`** — npm passes `3100` positionally (`next start 3100`), which Next reads as a project dir and errors. |
 | `npx tsc --noEmit` | Typecheck (should be clean) |
 | `npm run lint` | ESLint (one known pre-existing warning in `CartContext.tsx`) |
 | `npm run embeddings` | Embed products missing a text embedding |
 | `npm run image-embeddings` | CLIP-embed product images |
-| `npm run evaluate` | P@k / R@k / NDCG@k over 4 methods |
+| `npm run evaluate` | P@k / R@k / NDCG@k over 4 retrieval methods |
+| `npm run evaluate:generation` | LLM-as-a-judge: grades the stage-6 summary on faithfulness/relevance/helpfulness (needs `GROQ_API_KEY`; set `JUDGE_MODEL` for a stricter, bias-free read) |
 | `npm test` | Vitest unit tests (extraction schemas/checks, rate limiter) |
 | `npm run extract:samples` | Regenerate `eval/docs/*` (9 labelled docs + expected JSON) and `public/samples/*` |
 | `BASE_URL=… npm run eval:extract` | Score `/api/extract` against ground truth (slow on purpose: ~40 s between docs for the free-tier token limits) |
@@ -164,7 +166,7 @@ Invariants — **do not break these**:
 2. **Only the last 6 `user`/`assistant` messages** (600 chars each) are accepted; client-supplied `system`/`tool` roles are dropped.
 3. **Step 0 uses `tool_choice: 'required'`** (falls back to `'auto'` if the provider 400s). Without it the model answers from memory and invents products.
 4. **`max_tokens = 400`, `MAX_STEPS = 6`.** A "best X and add it" request needs 4 passes (search → `get_product_details` ×3 → add → explain, ≈6k tokens of the 8k/min budget).
-4b. **ReAct trace:** the route returns `{ reply, steps: [{thought?, action, observation}] }` via `respond()`; `ChatWidget` renders it as a `<details>` "How I got this". Thoughts are optional (the model may not write one) and are dropped if `isGrounded()` fails. `COMPOUND_INTENT` includes `best|cheapest|compare|recommend|better` so those requests are explained by the model instead of short-circuited.
+4b. **ReAct trace + SSE streaming:** the route responds with an **`text/event-stream`** (not one JSON blob). Per agent pass it emits a `step` event `{thought?, action, observation}`; it ends with a terminal **`done`** event `{ reply, steps }` or an **`error`** event. `ChatWidget` reads the stream (`res.body.getReader()`), shows steps live, and renders the final trace as a `<details>` "How I got this". **Streams PROGRESS only, never raw tokens** — the final reply is still assembled and run through `isGrounded()` / short-circuits **server-side before the `done` event**, so streaming does NOT bypass the guardrail. **Preflight errors stay real HTTP:** rate limit (429), bad JSON body (400), missing `GROQ_API_KEY` (503), empty history (400) are returned as `NextResponse.json` with the real status *before* the stream opens. Thoughts are optional and dropped if `isGrounded()` fails. `COMPOUND_INTENT` includes `best|cheapest|compare|recommend|better` so those requests are explained by the model instead of short-circuited.
 4c. **Eight tools** now (adds `remove_from_cart`; `view_cart` returns `product_id` so the agent can act on what it sees): `search_products`, `get_product_details` (specs/rating/price range; its prices feed the guardrail), `add_to_cart`, `add_to_wishlist`, `save_for_later`, `view_cart`, `view_saved`.
 5. **Grounding guardrail** `isGrounded()`: every `$` amount in a model-written reply must match a price returned by a tool this turn (search results **and** cart unit/line/total prices). Handles `$1,199`. Failure → deterministic fallback; "not in the catalog" wording only if a search actually ran.
 6. **Short-circuits (no extra model pass):**
@@ -190,7 +192,7 @@ spoken. Transcript lives in a ref because `SpeechRecognition.onend` fires outsid
 
 **Tables:** `category`, `products` (`fts tsvector` generated, `embedding vector(384)`, `image_embedding vector(512)`),
 `product_variants`, `product_spec`, `cart_items`, `saved_items` (`kind` = `wishlist`|`saved_for_later`).
-**SQL order:** `schema.sql` → `pipeline.sql` → `wishlist.sql` → `image-search.sql`. Catalog ≈ 32 products, 4 categories.
+**SQL order:** `schema.sql` → `pipeline.sql` → `wishlist.sql` → `image-search.sql`. Catalog = **164 products, 8 categories** (Electronics, Fashion, Shoes, Accessories, Beauty, Home & Kitchen, Sports & Outdoors, Books). Built by `scripts/catalog-data.mjs` (data) → `scripts/fetch-catalog-images.mjs` → `scripts/seed-catalog.mjs` (idempotent), then `npm run embeddings` + `npm run image-embeddings`. The old **"Dress" category was renamed "Fashion"**. Price model: `product_variants.price` is the **final** selling price everywhere (card/page/cart/agent agree); `discount_percent` only drives a struck-through "was" price computed in `src/lib/catalog.ts` `priceInfo()`.
 
 **Users** live in Supabase's built-in `auth.users` (Authentication → Users, or Table Editor with schema `auth`).
 There is **no** `public.users`/`profiles` table. `cart_items.user_id` and `saved_items.user_id` reference
@@ -260,7 +262,7 @@ Tailwind v4 utility classes; dark theme (slate/indigo). Keep copy honest — no 
 7. **Rate limiter is per-instance memory** — use Redis/Upstash for multi-instance. IP comes from proxy headers (spoofable).
 8. **CSP `'unsafe-inline'`** — move to nonces via middleware.
 9. Housekeeping: the "Dynamic server usage" log during `next build` for `/` is benign noise; the headphones product photo shows earbuds; no `LICENSE` (owner must choose the holder).
-10. Catalog is tiny (~32) so hybrid/rerank gains are hard to show — documented honestly in the README's evaluation section.
+10. Catalog is 164 products — larger than before, but still small and clean, so hybrid/rerank gains over plain semantic search stay modest — documented honestly in the README's evaluation section.
 
 ---
 

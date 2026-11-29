@@ -3,9 +3,11 @@
 A full-stack e-commerce demo built around four AI capabilities that go well beyond a typical CRUD shop:
 
 1. **Hybrid search** — a 6-stage retrieval pipeline (keyword + semantic → fusion → cross-encoder rerank → LLM), with hard metadata filters and a reproducible evaluation harness.
-2. **Conversational shopping agent** — an LLM that *takes real actions* through tool calling (search, add to cart, wishlist, view cart), guarded by a code-level grounding check so it can't invent products or prices. Supports voice in and out.
+2. **Conversational shopping agent** — an LLM that *takes real actions* through tool calling (search, add to cart, wishlist, view cart), guarded by a code-level grounding check so it can't invent products or prices. Its progress streams to the UI over Server-Sent Events, and it supports voice in and out.
 3. **Visual search** — upload a photo and find visually similar products with CLIP image embeddings.
 4. **Document AI** — extract structured data from **invoices, receipts and product datasheets** with a vision-capable model, schema validation and arithmetic cross-checks, scored on a labelled evaluation set.
+
+The catalog is **164 products across 8 categories** (Electronics, Fashion, Shoes, Accessories, Beauty, Home & Kitchen, Sports & Outdoors, Books), with real product images and a consistent pricing model.
 
 > **Live demo:** https://advishopping1.onrender.com
 > Hosted on a free tier, so the first visit after idle can take up to a minute to wake up.
@@ -153,6 +155,12 @@ Four model passes (~6k tokens), so on the free tier expect roughly one such requ
 
 The free tier is metered **per minute** (8,000 tokens/min for the default model). Every pass re-sends the system prompt, all tool schemas and the history, so the route is built to be frugal: a compact prompt and schemas, a capped history, and skipping the redundant final pass on writes and views. A typical "add X to cart" costs roughly 1.9–2.5k tokens.
 
+### Live progress (streaming)
+
+`/api/chat` responds with a **Server-Sent Events** stream (`text/event-stream`), not a single JSON blob. The agent can take several passes (search → compare → act → explain), so instead of a spinner the widget shows each step as it happens: a `step` event per completed Thought → Action → Observation, then a terminal `done` event carrying the final reply and the full trace (or an `error` event).
+
+Crucially, **only progress is streamed, never the model's raw tokens.** The final reply is still assembled and run through the grounding guardrail *server-side* before the `done` event is emitted, so streaming can't be used to leak an ungrounded price — the safety properties below are unchanged. Preflight failures (rate limit, bad body, missing key) are returned as ordinary HTTP status codes + JSON *before* the stream opens, so the client still sees real error codes.
+
 ### Voice
 
 [`src/components/ChatWidget.tsx`](src/components/ChatWidget.tsx) uses the browser's **Web Speech API** — `SpeechRecognition` for speech-to-text and `SpeechSynthesis` for replies. No dependency and no API key. Replies are spoken **only when the message was spoken**, so typing never makes the page start talking. Supported in Chrome, Edge and Safari; the mic button is hidden where unsupported.
@@ -221,6 +229,10 @@ upload ─► detect real file type from its bytes ─► PDF? read the text lay
 
 ## Evaluation
 
+Two harnesses, because retrieval and generation fail in different ways and need different yardsticks.
+
+### Retrieval quality
+
 `npm run evaluate` scores **20 labeled queries** across four methods, with precision@k, recall@k and NDCG@k:
 
 ```
@@ -231,7 +243,19 @@ hybrid               33.0%   97.8%    99.3%
 hybrid+rerank        33.0%   97.8%    99.6%
 ```
 
-**Reading this honestly.** Keyword-only is clearly weak (58% NDCG — it returns nothing for meaning-based queries). But on a ~32-product catalog with clean queries, semantic search alone already saturates the benchmark, so hybrid and reranking show little measurable gain. The large wins those techniques are known for need larger, noisier corpora. Having the harness is what makes that statement provable rather than a guess — and it justified `DISABLE_RERANKER=true` on the small production host (+0.3% NDCG isn't worth ~80 MB).
+**Reading this honestly.** Keyword-only is clearly weak (58% NDCG — it returns nothing for meaning-based queries). But with clean, well-separated queries, semantic search alone already saturates the benchmark, so hybrid and reranking show little measurable gain. The large wins those techniques are known for need larger, noisier corpora and ambiguous queries. Having the harness is what makes that statement provable rather than a guess — and it justified `DISABLE_RERANKER=true` on the small production host (+0.3% NDCG isn't worth ~80 MB).
+
+### Generation quality (LLM-as-a-judge)
+
+Retrieval metrics answer *"did we fetch the right products?"* — but stage 6 writes **free text**, and there is no precision/recall for a paragraph. `npm run evaluate:generation` ([`scripts/evaluate-generation.mjs`](scripts/evaluate-generation.mjs)) uses a **second LLM as a grader**: for each query it runs the real retrieval pipeline, generates the assistant summary, then asks a separate judge model to score that answer 1–5 on three dimensions:
+
+| Dimension | What it measures |
+|---|---|
+| **Faithfulness** | Every product, feature or price mentioned is grounded in the products that were retrieved — nothing invented |
+| **Relevance** | The answer actually addresses the customer's query intent |
+| **Helpfulness** | It gives real guidance to help the customer choose, not generic filler |
+
+The judge runs at **temperature 0** and must write its rationale **before** the scores (which reduces variance and makes the grade auditable). `JUDGE_MODEL` can be set to a different model from the generator, because grading with the same model family tends to inflate scores ("self-preference bias"). This is the quality-tracking complement to the agent's runtime grounding guardrail: the judge measures *how good* an answer is over a fixed query set, while the guardrail deterministically *blocks* ungrounded `$` amounts in production. Needs `GROQ_API_KEY`.
 
 ---
 
@@ -301,7 +325,7 @@ Document AI: PDF text layers are read with unpdf; photos go straight to the mult
 
 | Table | Purpose |
 |---|---|
-| `category` | Electronics, Dress, Books, Accessories |
+| `category` | Electronics, Fashion, Shoes, Accessories, Beauty, Home & Kitchen, Sports & Outdoors, Books (8) |
 | `products` | name, description, stock, rating, discount, `fts tsvector` (generated), `embedding vector(384)`, `image_embedding vector(512)` |
 | `product_variants` | color / size / price / stock / image per product |
 | `product_spec` | key–value specifications |
@@ -418,15 +442,20 @@ node scripts/create-demo-user.mjs
 | `npm run lint` | ESLint |
 | `npm run embeddings` | embed products that lack a text embedding |
 | `npm run image-embeddings` | CLIP-embed product images |
-| `npm run evaluate` | precision / recall / NDCG across the 4 methods |
+| `npm run evaluate` | precision / recall / NDCG across the 4 retrieval methods |
+| `npm run evaluate:generation` | LLM-as-a-judge: scores the stage-6 summary on faithfulness / relevance / helpfulness |
 | `npm test` | unit tests (Vitest) for extraction logic and the rate limiter |
 | `npm run extract:samples` | regenerate the labelled document set in `eval/docs/` and the UI samples |
 | `npm run eval:extract` | score document extraction against ground truth (needs the app running) |
 | `node scripts/create-demo-user.mjs` | create or reset the shared demo user |
-| `node scripts/add-products.mjs` | seed extra products |
-| `node scripts/add-phones.mjs` | seed phone models with variants |
-| `node scripts/download-images.mjs` | fetch product images locally |
+| `node scripts/fetch-catalog-images.mjs` | download + normalise every catalog image to 800² WebP (`--force` to replace) |
+| `node scripts/seed-catalog.mjs` | ensure categories, update legacy product images, insert new products (idempotent, skip-by-name) |
+| `node scripts/add-products.mjs` | seed extra products (legacy) |
+| `node scripts/add-phones.mjs` | seed phone models with variants (legacy) |
+| `node scripts/download-images.mjs` | fetch product images locally (legacy) |
 | `node scripts/enrich-descriptions.mjs` | rewrite descriptions function-first, then re-embed |
+
+The current catalog (164 products / 8 categories) is defined as data in `scripts/catalog-data.mjs`; `fetch-catalog-images.mjs` then `seed-catalog.mjs` build it, after which `npm run embeddings` and `npm run image-embeddings` fill in any missing vectors.
 
 ---
 
@@ -542,7 +571,7 @@ It returns booleans only (no keys, URLs or versions) and is rate limited per IP.
 - **The model runtime is a legacy major version.** `@xenova/transformers` v2 is unmaintained; its successor is `@huggingface/transformers` v3. Security issues in its dependencies are handled with `overrides` (see Security notes), but a migration is the proper long-term fix.
 Stated plainly, because they matter:
 
-- **Small catalog (~32 products).** Hybrid and rerank gains are hard to show at this scale; the evaluation says so.
+- **Catalog is 164 products across 8 categories** — large enough to browse convincingly, but still small and clean next to a real store, so the hybrid/rerank gains over plain semantic search remain modest; the evaluation says so.
 - **No real checkout.** The button explains that payments aren't implemented; "buy" adds to the cart.
 - **Shared demo account** — two visitors using it at the same moment see the same cart.
 - **Free-tier LLM limits** — a handful of agent messages per minute for the whole deployment.
