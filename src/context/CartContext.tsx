@@ -57,7 +57,11 @@ export function CartProvider({ children }: { children: ReactNode }) {
 
   // showLoading=false keeps the current cart on screen while it re-fetches.
   const fetchCart = useCallback(async (showLoading = true) => {
-    const { data: { user } } = await supabase.auth.getUser();
+    // getSession() reads the cached session locally — no auth-server call. This
+    // runs on every page load (mount), so using getUser() here was hammering
+    // Supabase's auth rate limit while browsing. RLS still enforces ownership.
+    const { data: { session } } = await supabase.auth.getSession();
+    const user = session?.user;
     if (!user) {
       setCart([]);
       setLoading(false);
